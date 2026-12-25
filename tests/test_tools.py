@@ -21,13 +21,26 @@ class Logs(unittest.TestCase):
     def test_empty(self):
         self.assertEqual(analyze([])["errors_404"], 0)
 
+    def test_early_timeout_and_malformed_protocol(self):
+        prefix = "192.0.2.1 - - [14/Oct/2025:10:00:00 +0000] "
+        report = analyze([prefix + '"-" 408 0',
+                          prefix + '"GET / HTTP/..." 200 1',
+                          prefix + '"GET /docs HTTP/2" 200 45'])
+        self.assertEqual(report["status_counts"], {"408": 1, "200": 1})
+        self.assertEqual(report["top_clients"], {"192.0.2.1": 2})
+        self.assertEqual(report["top_pages"], {"/docs": 1})
+        self.assertEqual(report["skipped_lines"], 1)
+
 
 class Endpoint(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/slow":
             time.sleep(0.3)
             return
-        self.send_response(int(self.path[1:]))
+        if self.path == "/caf%C3%A9?q=%C3%A9&next=%2F":
+            self.send_response(200)
+        else:
+            self.send_response(int(self.path[1:]))
         self.end_headers()
 
 
@@ -48,6 +61,9 @@ class Health(unittest.TestCase):
 
     def test_timeout(self):
         self.assertFalse(check(self.url + "/slow", timeout=0.05)[0])
+
+    def test_utf8_and_existing_escapes(self):
+        self.assertTrue(check(self.url + "/caf\u00e9?q=\u00e9&next=%2F")[0])
 
     def test_invalid_url(self):
         with self.assertRaises(ValueError):

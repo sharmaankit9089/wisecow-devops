@@ -1,11 +1,15 @@
 """Exercise the real HTTP handler with deterministic render output."""
+from contextlib import redirect_stderr
 import http.client
+import io
 import subprocess
 from threading import Thread
 import unittest
 from unittest.mock import patch
 
 from server import Handler, Server
+from scripts.health_check import check
+from scripts.log_analyzer import analyze
 
 
 class WebTests(unittest.TestCase):
@@ -30,6 +34,19 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.request("/?test=1"),
                          (200, b"<pre>&lt;cow&gt; &amp; friends</pre>\n"))
         render.assert_called_once_with(["./wisecow.sh", "--render"], timeout=4)
+
+    @patch("server.subprocess.check_output", return_value=b"^__^")
+    def test_probe_content_and_analyze_real_access_logs(self, _render):
+        url = f"http://127.0.0.1:{self.server.server_port}/"
+        with redirect_stderr(io.StringIO()) as log:
+            self.assertTrue(check(url + "?view=private", expect="^__^")[0])
+            self.assertEqual(check(url + "healthz", expect="^__^"),
+                             (False, "HTTP 200, expected text missing"))
+            self.assertFalse(check(url + "missing")[0])
+        self.assertNotIn("private", log.getvalue())
+        report = analyze(log.getvalue().splitlines())
+        self.assertEqual(report["status_counts"], {"200": 2, "404": 1})
+        self.assertEqual(report["top_missing_pages"], {"/missing": 1})
 
     @patch("server.subprocess.check_output")
     def test_routes_skip_renderer(self, render):

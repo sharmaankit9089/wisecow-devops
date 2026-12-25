@@ -22,7 +22,9 @@ jobs:
       - name: Build image
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_SHA"
-          docker build -t "$image" .
+          docker build -t "$image" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" .
           echo "IMAGE=$image" >> "$GITHUB_ENV"
       - name: Verify renderer with a read-only filesystem
         run: docker run --rm --read-only --cap-drop ALL "$IMAGE" --render | grep -F '^__^'
@@ -32,14 +34,27 @@ jobs:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
           docker push "$IMAGE"
-          docker logout ghcr.io
       - name: Create disposable Kubernetes cluster
         uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc # v1
         with:
           cluster_name: wisecow
       - name: Deploy and verify HTTPS through the Service
         run: bash scripts/deploy.sh "$IMAGE"
+      - name: Verify a repeat deployment preserves client trust and running pods
+        shell: bash
+        run: |
+          pods() {
+            kubectl --context kind-wisecow -n default get pods -l app=wisecow \
+              -o custom-columns=UID:.metadata.uid --no-headers | sort
+          }
+          pods > .tls/before
+          cp .tls/tls.crt .tls/initial.crt
+          bash scripts/deploy.sh "$IMAGE"
+          pods > .tls/after
+          diff -u .tls/before .tls/after
+          cmp .tls/initial.crt .tls/tls.crt
       - name: Verify internal DNS, HTTPS and replica recovery
         run: bash tests/recovery.sh
       - name: Collect diagnostics
@@ -53,7 +68,9 @@ jobs:
             echo "### Verified HTTPS on disposable Kubernetes"
             echo "\`$IMAGE\`"
             echo '~~~'
-            kubectl get deployment/wisecow service/wisecow
+            kubectl --context kind-wisecow -n default get deployment/wisecow service/wisecow
+            echo "Repeat deployment preserved the certificate and pod identities."
+            cat .tls/probes.json
             cat .tls/recovery.txt
             openssl x509 -in .tls/tls.crt -noout -ext subjectAltName
             echo '~~~'

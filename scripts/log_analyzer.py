@@ -7,7 +7,9 @@ import re
 import zlib
 
 ENTRY = re.compile(
-    r'^(\S+) \S+ \S+ \[[^]]+\] "\S+ (\S+) HTTP/[\d.]+" ([1-5]\d\d) (?:\d+|-)(?:\s|$)'
+    r'^(?P<client>\S+) \S+ \S+ \[[^]]+\] '
+    r'"(?:-|[^"\s]+ (?P<target>[^"\s]+) HTTP/[0-9]+(?:\.[0-9]+)?)" '
+    r'(?P<status>[1-5][0-9]{2}) (?:[0-9]+|-)(?:\s|$)'
 )
 
 
@@ -20,13 +22,15 @@ def analyze(lines, top=5):
         if not match:
             skipped += 1
             continue
-        client, target, status = match.groups()
-        path = target.partition("?")[0]
-        pages[path] += 1
-        if status == "404":
-            missing[path] += 1
-        clients[client] += 1
+        status = match["status"]
+        clients[match["client"]] += 1
         statuses[status] += 1
+        # An early timeout can produce a valid record without a request line.
+        if match["target"] is not None:
+            path = match["target"].partition("?")[0]
+            pages[path] += 1
+            if status == "404":
+                missing[path] += 1
     total = sum(statuses.values())
     failures = sum(count for code, count in statuses.items() if code.startswith("5"))
     return {

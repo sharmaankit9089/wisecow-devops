@@ -14,6 +14,19 @@ render_slots = BoundedSemaphore(4)
 class Handler(BaseHTTPRequestHandler):
     timeout = 5
 
+    def handle(self):
+        try:
+            super().handle()
+        except (ssl.SSLError, ConnectionResetError, BrokenPipeError) as exc:
+            # TLS negotiation runs in this worker. A client can reject the cert.
+            self.log_error("Connection closed: %s", exc)
+
+    def log_request(self, code="-", size="-"):
+        # Keep normal access logs useful for the analyzer without storing queries.
+        path = getattr(self, "path", "-").partition("?")[0]
+        self.log_message('"%s %s %s" %s %s', self.command or "-", path,
+                         self.request_version, code, size)
+
     def do_HEAD(self):
         self.do_GET()
 

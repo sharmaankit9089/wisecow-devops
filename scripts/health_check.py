@@ -4,10 +4,10 @@ import http.client
 import json
 import ssl
 import time
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 
-def check(url, timeout=5, ca=None):
+def check(url, timeout=5, ca=None, expect=None):
     if any(ord(c) <= 32 or ord(c) == 127 for c in url):
         raise ValueError("encode spaces and control characters in the URL")
     target = urlsplit(url)
@@ -24,12 +24,19 @@ def check(url, timeout=5, ca=None):
         options["context"] = ssl.create_default_context(cafile=ca)
     conn = client(target.hostname, target.port, **options)
     try:
-        path = target.path or "/"
+        # http.client expects an ASCII request target. Preserve existing escapes.
+        safe = "/%:@!$&'()*+,;=-._~"
+        path = quote(target.path or "/", safe=safe)
         if target.query:
-            path += "?" + target.query
+            path += "?" + quote(target.query, safe=safe + "?")
         conn.request("GET", path)
-        status = conn.getresponse().status
-        return 200 <= status < 300, f"HTTP {status}"
+        with conn.getresponse() as response:
+            status = response.status
+            if not 200 <= status < 300:
+                return False, f"HTTP {status}"
+            if expect and expect.encode("utf-8") not in response.read(65536):
+                return False, f"HTTP {status}, expected text missing"
+            return True, f"HTTP {status}"
     except http.client.InvalidURL as exc:
         raise ValueError(str(exc)) from exc
     except (OSError, http.client.HTTPException) as exc:
@@ -43,6 +50,7 @@ def main():
     parser.add_argument("url")
     parser.add_argument("--timeout", type=float, default=5)
     parser.add_argument("--ca", help="trusted PEM certificate for HTTPS")
+    parser.add_argument("--expect", help="require UTF-8 text in the first 64 KiB of the body")
     parser.add_argument("--count", type=int, default=1, help="number of probes")
     parser.add_argument("--interval", type=float, default=1, help="seconds between probes")
     parser.add_argument("--json", action="store_true", help="emit one JSON report")
@@ -58,7 +66,7 @@ def main():
             time.sleep(args.interval)
         start = time.monotonic()
         try:
-            ok, detail = check(args.url, args.timeout, args.ca)
+            ok, detail = check(args.url, args.timeout, args.ca, args.expect)
         except (ValueError, OSError, OverflowError, http.client.InvalidURL) as exc:
             parser.error(str(exc))
         elapsed = round((time.monotonic() - start) * 1000, 2)
