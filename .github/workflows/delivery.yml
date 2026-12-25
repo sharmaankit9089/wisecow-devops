@@ -1,12 +1,24 @@
 name: Wisecow delivery
+
 on: [push, pull_request, workflow_dispatch]
+
 permissions:
   contents: read
-  packages: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TRIVY_VERSION: 0.77.0
+  TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+
 jobs:
-  delivery:
+  verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 10
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -14,36 +26,88 @@ jobs:
       - name: Check syntax, lint shell scripts and run tests
         run: |
           python3 -m compileall -q server.py scripts tests
-          bash -n wisecow.sh
-          bash -n scripts/deploy.sh
-          bash -n tests/recovery.sh
+          bash -n wisecow.sh scripts/deploy.sh tests/recovery.sh
           shellcheck wisecow.sh scripts/deploy.sh tests/recovery.sh
           python3 -m unittest discover -v
       - name: Build image
+        id: meta
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_SHA"
           docker build -t "$image" \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" .
-          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
       - name: Verify renderer with a read-only filesystem
-        run: docker run --rm --read-only --cap-drop ALL "$IMAGE" --render | grep -F '^__^'
-      - name: Publish commit image to GHCR
+        run: docker run --rm --read-only --cap-drop ALL "${{ steps.meta.outputs.image }}" --render | grep -F '^__^'
+      - name: Scan image for fixable HIGH and CRITICAL vulnerabilities
+        run: |
+          curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
+            -o "$RUNNER_TEMP/trivy.tar.gz"
+          echo "${TRIVY_SHA256}  $RUNNER_TEMP/trivy.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/trivy.tar.gz" -C "$RUNNER_TEMP" trivy
+          "$RUNNER_TEMP/trivy" image --scanners vuln --severity HIGH,CRITICAL \
+            --ignore-unfixed --exit-code 1 "${{ steps.meta.outputs.image }}"
+      - name: Export verified image artifact
         if: github.event_name != 'pull_request'
+        run: docker save "${{ steps.meta.outputs.image }}" | gzip > "$RUNNER_TEMP/image.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name != 'pull_request'
+        with:
+          name: wisecow-image
+          path: ${{ runner.temp }}/image.tar.gz
+          retention-days: 1
+
+  publish:
+    needs: verify
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wisecow-image
+          path: ${{ runner.temp }}
+      - name: Publish verified image to GHCR
         env:
+          IMAGE: ${{ needs.verify.outputs.image }}
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          gzip -dc "$RUNNER_TEMP/image.tar.gz" | docker load
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           trap 'docker logout ghcr.io' EXIT
           docker push "$IMAGE"
+          if [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
+            latest="${IMAGE%:*}:latest"
+            docker tag "$IMAGE" "$latest"
+            docker push "$latest"
+          fi
+
+  deploy:
+    needs: [verify, publish]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: Create disposable Kubernetes cluster
         uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc # v1
         with:
           cluster_name: wisecow
-      - name: Deploy and verify HTTPS through the Service
+      - name: Deploy from GHCR with cert-manager TLS and verify HTTPS
+        env:
+          IMAGE: ${{ needs.verify.outputs.image }}
+          PULL_FROM_REGISTRY: "1"
         run: bash scripts/deploy.sh "$IMAGE"
-      - name: Verify a repeat deployment preserves client trust and running pods
+      - name: Verify repeat deployment preserves certificate and running pods
         shell: bash
+        env:
+          IMAGE: ${{ needs.verify.outputs.image }}
+          PULL_FROM_REGISTRY: "1"
         run: |
           pods() {
             kubectl --context kind-wisecow -n default get pods -l app=wisecow \
@@ -55,23 +119,25 @@ jobs:
           pods > .tls/after
           diff -u .tls/before .tls/after
           cmp .tls/initial.crt .tls/tls.crt
-      - name: Verify internal DNS, HTTPS and replica recovery
+      - name: Verify internal DNS, TLS trust and replica recovery
         run: bash tests/recovery.sh
       - name: Collect diagnostics
         if: failure()
         run: |
-          kubectl --context kind-wisecow get pods,svc,events
+          kubectl --context kind-wisecow get pods,svc,events,certificate,issuer,pdb,netpol -A
           kubectl --context kind-wisecow logs -l app=wisecow --tail=30
       - name: Record deployment evidence
+        env:
+          IMAGE: ${{ needs.verify.outputs.image }}
         run: |
           {
             echo "### Verified HTTPS on disposable Kubernetes"
-            echo "\`$IMAGE\`"
+            echo "\`$IMAGE\` (pulled from GHCR)"
             echo '~~~'
-            kubectl --context kind-wisecow -n default get deployment/wisecow service/wisecow
+            kubectl --context kind-wisecow -n default get deployment,service,certificate,pdb,netpol -l app=wisecow
             echo "Repeat deployment preserved the certificate and pod identities."
             cat .tls/probes.json
             cat .tls/recovery.txt
-            openssl x509 -in .tls/tls.crt -noout -ext subjectAltName
+            openssl x509 -in .tls/tls.crt -noout -ext subjectAltName -dates
             echo '~~~'
           } >> "$GITHUB_STEP_SUMMARY"

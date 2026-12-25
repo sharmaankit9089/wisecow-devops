@@ -1,0 +1,34 @@
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: wisecow-selfsigned
+  labels:
+    app: wisecow
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: wisecow-tls
+  labels:
+    app: wisecow
+spec:
+  secretName: wisecow-tls
+  duration: 168h
+  renewBefore: 48h
+  privateKey:
+    algorithm: RSA
+    size: 2048
+    rotationPolicy: Always
+  commonName: localhost
+  dnsNames:
+    - localhost
+    - wisecow
+    - wisecow.default.svc
+    - wisecow.default.svc.cluster.local
+  ipAddresses:
+    - 127.0.0.1
+  issuerRef:
+    name: wisecow-selfsigned
+    kind: Issuer

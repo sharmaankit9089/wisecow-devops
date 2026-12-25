@@ -1,5 +1,6 @@
 """Probe an application's HTTP status without following redirects."""
 import argparse
+from datetime import datetime, timezone
 import http.client
 import json
 import ssl
@@ -24,7 +25,7 @@ def check(url, timeout=5, ca=None, expect=None):
         options["context"] = ssl.create_default_context(cafile=ca)
     conn = client(target.hostname, target.port, **options)
     try:
-        # http.client expects an ASCII request target. Preserve existing escapes.
+        # http.client expects an ASCII request target; preserve existing escapes.
         safe = "/%:@!$&'()*+,;=-._~"
         path = quote(target.path or "/", safe=safe)
         if target.query:
@@ -45,6 +46,11 @@ def check(url, timeout=5, ca=None, expect=None):
         conn.close()
 
 
+def _append_log(path, line):
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(f"{datetime.now(timezone.utc).isoformat()} | {line}\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("url")
@@ -53,6 +59,7 @@ def main():
     parser.add_argument("--expect", help="require UTF-8 text in the first 64 KiB of the body")
     parser.add_argument("--count", type=int, default=1, help="number of probes")
     parser.add_argument("--interval", type=float, default=1, help="seconds between probes")
+    parser.add_argument("--log", help="append timestamped probe results to a file")
     parser.add_argument("--json", action="store_true", help="emit one JSON report")
     args = parser.parse_args()
     if not 0 < args.timeout <= 300:
@@ -73,8 +80,14 @@ def main():
         state = "UP" if ok else "DOWN"
         successes += int(ok)
         samples.append({"status": state, "detail": detail, "elapsed_ms": elapsed})
+        line = f"{state} | {detail} | {elapsed:.0f} ms"
+        if args.log:
+            try:
+                _append_log(args.log, f"{args.url} | {line}")
+            except OSError as exc:
+                parser.error(str(exc))
         if not args.json:
-            print(f"{state} | {detail} | {elapsed:.0f} ms", flush=True)
+            print(line, flush=True)
     availability = round(100 * successes / args.count, 2)
     if args.json:
         print(json.dumps({"samples": samples, "availability_percent": availability}))

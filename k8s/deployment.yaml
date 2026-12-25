@@ -20,6 +20,15 @@ spec:
         app: wisecow
     spec:
       automountServiceAccountToken: false
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: wisecow
+                topologyKey: kubernetes.io/hostname
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -29,7 +38,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: wisecow
-          image: wisecow:local
+          image: ghcr.io/sharmaankit9089/wisecow-devops:latest
           imagePullPolicy: IfNotPresent
           env:
             - name: TLS_DIR

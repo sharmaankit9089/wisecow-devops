@@ -1,9 +1,12 @@
-"""Exercise the real HTTP handler with deterministic render output."""
+"""Exercise the real HTTP handler, TLS reload and graceful shutdown."""
 from contextlib import redirect_stderr
 import http.client
 import io
+from pathlib import Path
+import ssl
 import subprocess
-from threading import Thread
+import tempfile
+from threading import Event, Thread, Timer
 import unittest
 from unittest.mock import patch
 
@@ -69,3 +72,54 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.request("/")[0], 503)
         self.assertEqual(self.request("/healthz")[0], 200)
         slots.release.assert_not_called()
+
+    @patch("server._load_tls_context", side_effect=["ctx1", "ctx2", ssl.SSLError("bad")])
+    def test_tls_reload_and_fallback(self, loader):
+        with tempfile.TemporaryDirectory() as folder:
+            crt = Path(folder) / "tls.crt"
+            key = Path(folder) / "tls.key"
+            crt.write_text("v1")
+            key.write_text("k1")
+            with Server(("127.0.0.1", 0), Handler, tls_dir=folder) as server:
+                self.assertEqual(server.context, "ctx1")
+                self.assertEqual(server._refresh_tls(), "ctx1")
+                self.assertEqual(loader.call_count, 1)
+                crt.write_text("v2-updated")
+                self.assertEqual(server._refresh_tls(), "ctx2")
+                crt.write_text("v3-broken-write")
+                self.assertEqual(server._refresh_tls(), "ctx2")
+
+    def test_graceful_shutdown_drains_active_request(self):
+        started, release = Event(), Event()
+        result = {}
+
+        def slow_render(*_args, **_kwargs):
+            started.set()
+            release.wait(timeout=3)
+            return b"drained"
+
+        with patch("server.subprocess.check_output", side_effect=slow_render):
+            server = Server(("127.0.0.1", 0), Handler)
+            serve_thread = Thread(target=server.serve_forever, daemon=True)
+            serve_thread.start()
+
+            def client_call():
+                conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+                try:
+                    conn.request("GET", "/")
+                    resp = conn.getresponse()
+                    result["response"] = (resp.status, resp.read())
+                finally:
+                    conn.close()
+
+            client_thread = Thread(target=client_call)
+            client_thread.start()
+            self.assertTrue(started.wait(timeout=2))
+            stop_thread = Thread(target=server.shutdown)
+            stop_thread.start()
+            stop_thread.join(timeout=2)
+            Timer(0.1, release.set).start()
+            server.server_close()
+            client_thread.join(timeout=2)
+            serve_thread.join(timeout=2)
+        self.assertEqual(result["response"], (200, b"<pre>drained</pre>\n"))
