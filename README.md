@@ -6,7 +6,15 @@ AccuKnox DevOps Trainee assessment · [Deployment workflow](.github/workflows/de
 
 Wisecow returns a random fortune in a speech bubble above an ASCII cow. The pipeline builds a container, publishes it to GitHub Container Registry (GHCR) and deploys that same build to a disposable Kubernetes cluster.
 
-**[View a verified deployment](https://github.com/sharmaankit9089/wisecow-devops/actions/runs/51741785087)** for the rollout and certificate details. The HTTPS step shows the actual cow and HTTP status.
+**[Review the latest main run](https://github.com/sharmaankit9089/wisecow-devops/actions/workflows/delivery.yml?query=branch%3Amain)** for the rollout, certificate details and recovery report. The HTTPS step shows the actual cow and HTTP status.
+
+| Assessment area | Implementation | How to verify |
+| --- | --- | --- |
+| Container | [Dockerfile](Dockerfile) and [entrypoint](wisecow.sh) | Run with a read-only filesystem below |
+| Deployment and TLS | [Deployment](k8s/deployment.yaml), [Service](k8s/service.yaml), [deploy script](scripts/deploy.sh) | Compare the certificate SANs with the Service DNS name |
+| CI/CD | [Actions workflow](.github/workflows/delivery.yml) | Check the GHCR push and the two ready replicas |
+| Recovery | [Integration test](tests/recovery.sh) | Compare removed and replacement pod names in the job summary |
+| Python objectives 3 and 4 | [Log analyzer](scripts/log_analyzer.py) and [health checker](scripts/health_check.py) | Run the examples or the [test suite](tests) |
 
 ```mermaid
 flowchart LR
@@ -19,6 +27,13 @@ flowchart LR
   H[TLS Secret] -.-> F
   H -.-> G
 ```
+
+## What the pipeline tests
+
+1. Compile Python, parse the Bash scripts, run ShellCheck and execute the standard-library tests.
+2. Build and run the actual renderer with a read-only filesystem and all Linux capabilities dropped.
+3. Publish the commit image on pushes, deploy it to kind, then verify the cow and three HTTPS probes through a port-forward.
+4. From inside the cluster, request `https://wisecow.default.svc/` using the mounted certificate. Remove one replica in the disposable runner, wait for two ready pods, then repeat the request from both pods. This checks DNS, Service routing and recovery. It does not measure uninterrupted availability during replacement.
 
 ## Run locally
 
@@ -55,7 +70,7 @@ When finished, run `kind delete cluster --name wisecow`. The ignored `.tls/` dir
 
 ### Design decisions
 
-- **Application.** [Bash](wisecow.sh) pipes fortune into cowsay. A [threaded Python server](server.py) replaces the original shared FIFO and netcat loop so requests can run concurrently. It escapes the output before wrapping it in HTML.
+- **Application.** [Bash](wisecow.sh) pipes fortune into cowsay. A [threaded Python server](server.py) escapes the output before wrapping it in HTML. Each pod allows four concurrent renderers. Excess render requests return 503 while the lightweight liveness endpoint stays independent.
 - **Availability.** Readiness calls `/` to exercise the renderer. Liveness calls `/healthz` so a renderer failure can remove a pod from traffic without repeatedly restarting the HTTP server. Rolling updates allow one extra pod and zero unavailable replicas.
 - **Isolation.** The container runs as UID 10001 with a read-only root filesystem, resource limits, no Linux capabilities and no mounted Kubernetes API token.
 - **TLS.** The ClusterIP Service routes port 443 to 4499. Each pod terminates TLS using a mounted Secret. A certificate checksum triggers a rollout when the key pair changes. The test explicitly trusts the generated certificate. A public deployment would need external routing, a real hostname and managed certificate renewal.
@@ -71,20 +86,20 @@ Both utilities use the standard library. Run the tests with `python3 -m unittest
 python3 scripts/log_analyzer.py examples/access.log --top 2
 ```
 
-Reads common and combined Apache/Nginx logs line by line, including gzip files ending in `.gz`. It groups query variants by path and reports skipped records separately. The sample has three requests, one 404 and two requests to `/`. The most active client is `192.0.2.1`.
+Reads common and combined Apache/Nginx logs line by line, including gzip files ending in `.gz`. It groups query variants by path, ranks missing pages and computes the 5xx percentage over parsed requests. Skipped records are reported separately. The sample has three requests, one 404 for `/missing` and two requests to `/`. The most active client is `192.0.2.1`.
 
 ### Objective 4 · Application health checker
 
 ```bash
-python3 scripts/health_check.py https://127.0.0.1:8443/ --timeout 5 --ca .tls/tls.crt
+python3 scripts/health_check.py https://127.0.0.1:8443/ --timeout 5 --ca .tls/tls.crt --count 3 --interval 1 --json
 ```
 
-Run while the port-forward is active. Omit `--ca` for sites using the system trust store. Each invocation measures a single GET and reports status and elapsed time. Redirects are reported directly so an unexpected login redirect can't mask an outage.
+Run while the port-forward is active. Omit `--ca` for sites using the system trust store. The default is one GET. The example reports three samples with elapsed milliseconds and the percentage that returned 2xx. This percentage covers only the observed samples. The timeout applies to socket operations. Redirects are reported directly so an unexpected login redirect can't mask an outage.
 
 | Exit | Meaning |
 | --- | --- |
-| 0 | UP, HTTP 2xx |
-| 1 | DOWN, other HTTP status, connection error, timeout or failed certificate verification |
+| 0 | All probes returned HTTP 2xx |
+| 1 | At least one probe returned another status or failed to connect, timed out or failed certificate verification |
 | 2 | Invalid arguments or configuration |
 
 ## Attribution

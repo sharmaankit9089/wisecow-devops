@@ -1,0 +1,1 @@
+"""Wisecow regression tests."""

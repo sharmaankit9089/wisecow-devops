@@ -4,34 +4,54 @@ import os
 import ssl
 import subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from threading import BoundedSemaphore
+
+
+# Leave capacity for health checks when the renderer is saturated.
+render_slots = BoundedSemaphore(4)
 
 
 class Handler(BaseHTTPRequestHandler):
     timeout = 5
 
+    def do_HEAD(self):
+        self.do_GET()
+
     def do_GET(self):
-        path = urlsplit(self.path).path
+        path = self.path.partition("?")[0]
         if path == "/healthz":
             body = b"ok\n"
+            content_type = "text/plain"
         elif path == "/":
+            if not render_slots.acquire(blocking=False):
+                self.send_error(503, "Renderer busy")
+                return
             try:
                 cow = subprocess.check_output(
                     ["./wisecow.sh", "--render"], timeout=4
                 ).decode(errors="replace")
-            except subprocess.SubprocessError:
+            except (OSError, subprocess.SubprocessError) as exc:
+                self.log_error("Render failed: %s", exc)
                 self.send_error(503)
                 return
+            finally:
+                render_slots.release()
+            if not cow.strip():
+                self.send_error(503, "Empty renderer output")
+                return
             body = f"<pre>{html.escape(cow)}</pre>\n".encode()
+            content_type = "text/html"
         else:
             self.send_error(404)
             return
         self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", f"{content_type}; charset=utf-8")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
 
 class Server(ThreadingHTTPServer):

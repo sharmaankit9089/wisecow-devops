@@ -4,6 +4,7 @@ from collections import Counter
 import gzip
 import json
 import re
+import zlib
 
 ENTRY = re.compile(
     r'^(\S+) \S+ \S+ \[[^]]+\] "\S+ (\S+) HTTP/[\d.]+" ([1-5]\d\d) (?:\d+|-)(?:\s|$)'
@@ -12,6 +13,7 @@ ENTRY = re.compile(
 
 def analyze(lines, top=5):
     pages, clients, statuses = Counter(), Counter(), Counter()
+    missing = Counter()
     skipped = 0
     for line in lines:
         match = ENTRY.match(line)
@@ -19,13 +21,21 @@ def analyze(lines, top=5):
             skipped += 1
             continue
         client, target, status = match.groups()
-        pages[target.partition("?")[0]] += 1
+        path = target.partition("?")[0]
+        pages[path] += 1
+        if status == "404":
+            missing[path] += 1
         clients[client] += 1
         statuses[status] += 1
+    total = sum(statuses.values())
+    failures = sum(count for code, count in statuses.items() if code.startswith("5"))
     return {
-        "requests": sum(statuses.values()),
+        "requests": total,
         "skipped_lines": skipped,
         "errors_404": statuses["404"],
+        "top_missing_pages": dict(missing.most_common(top)),
+        "errors_5xx": failures,
+        "server_error_percent": round(100 * failures / total, 2) if total else 0,
         "status_counts": dict(sorted(statuses.items())),
         "top_pages": dict(pages.most_common(top)),
         "top_clients": dict(clients.most_common(top)),
@@ -43,7 +53,7 @@ def main():
     try:
         with opener(args.log, "rt", encoding="utf-8", errors="replace") as lines:
             print(json.dumps(analyze(lines, args.top), indent=2))
-    except (OSError, EOFError) as exc:
+    except (OSError, EOFError, zlib.error) as exc:
         parser.error(str(exc))
 
 

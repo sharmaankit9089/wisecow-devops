@@ -1,15 +1,22 @@
 """Probe an application's HTTP status without following redirects."""
 import argparse
 import http.client
+import json
 import ssl
 import time
 from urllib.parse import urlsplit
 
 
 def check(url, timeout=5, ca=None):
+    if any(ord(c) <= 32 or ord(c) == 127 for c in url):
+        raise ValueError("encode spaces and control characters in the URL")
     target = urlsplit(url)
     if target.scheme not in ("http", "https") or not target.hostname:
         raise ValueError("provide an HTTP or HTTPS URL with a host")
+    if target.username is not None or target.port == 0:
+        raise ValueError("embedded credentials and port zero are unsupported")
+    if ca and target.scheme != "https":
+        raise ValueError("--ca requires HTTPS")
     options = {"timeout": timeout}
     client = http.client.HTTPConnection
     if target.scheme == "https":
@@ -23,6 +30,8 @@ def check(url, timeout=5, ca=None):
         conn.request("GET", path)
         status = conn.getresponse().status
         return 200 <= status < 300, f"HTTP {status}"
+    except http.client.InvalidURL as exc:
+        raise ValueError(str(exc)) from exc
     except (OSError, http.client.HTTPException) as exc:
         return False, str(exc)
     finally:
@@ -34,17 +43,36 @@ def main():
     parser.add_argument("url")
     parser.add_argument("--timeout", type=float, default=5)
     parser.add_argument("--ca", help="trusted PEM certificate for HTTPS")
+    parser.add_argument("--count", type=int, default=1, help="number of probes")
+    parser.add_argument("--interval", type=float, default=1, help="seconds between probes")
+    parser.add_argument("--json", action="store_true", help="emit one JSON report")
     args = parser.parse_args()
     if not 0 < args.timeout <= 300:
         parser.error("timeout must be positive and at most 300 seconds")
-    start = time.monotonic()
-    try:
-        ok, detail = check(args.url, args.timeout, args.ca)
-    except (ValueError, OSError, OverflowError) as exc:
-        parser.error(str(exc))
-    elapsed = (time.monotonic() - start) * 1000
-    print(f"{'UP' if ok else 'DOWN'} | {detail} | {elapsed:.0f} ms")
-    return 0 if ok else 1
+    if not 1 <= args.count <= 10000 or not 0 <= args.interval <= 3600:
+        parser.error("count must be 1..10000 and interval 0..3600 seconds")
+    samples = []
+    successes = 0
+    for index in range(args.count):
+        if index:
+            time.sleep(args.interval)
+        start = time.monotonic()
+        try:
+            ok, detail = check(args.url, args.timeout, args.ca)
+        except (ValueError, OSError, OverflowError, http.client.InvalidURL) as exc:
+            parser.error(str(exc))
+        elapsed = round((time.monotonic() - start) * 1000, 2)
+        state = "UP" if ok else "DOWN"
+        successes += int(ok)
+        samples.append({"status": state, "detail": detail, "elapsed_ms": elapsed})
+        if not args.json:
+            print(f"{state} | {detail} | {elapsed:.0f} ms", flush=True)
+    availability = round(100 * successes / args.count, 2)
+    if args.json:
+        print(json.dumps({"samples": samples, "availability_percent": availability}))
+    elif args.count > 1:
+        print(f"Availability: {successes}/{args.count} ({availability:.2f}%)")
+    return 0 if successes == args.count else 1
 
 
 if __name__ == "__main__":

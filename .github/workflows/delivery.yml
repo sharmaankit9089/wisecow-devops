@@ -8,11 +8,17 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Test operations tools
-        run: python3 -m unittest discover -s tests -v
+      - name: Check syntax, lint shell scripts and run tests
+        run: |
+          python3 -m compileall -q server.py scripts tests
+          bash -n wisecow.sh
+          bash -n scripts/deploy.sh
+          bash -n tests/recovery.sh
+          shellcheck wisecow.sh scripts/deploy.sh tests/recovery.sh
+          python3 -m unittest discover -v
       - name: Build image
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_SHA"
@@ -29,11 +35,13 @@ jobs:
           docker push "$IMAGE"
           docker logout ghcr.io
       - name: Create disposable Kubernetes cluster
-        uses: helm/kind-action@v1
+        uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc # v1
         with:
           cluster_name: wisecow
       - name: Deploy and verify HTTPS through the Service
         run: bash scripts/deploy.sh "$IMAGE"
+      - name: Verify internal DNS, HTTPS and replica recovery
+        run: bash tests/recovery.sh
       - name: Collect diagnostics
         if: failure()
         run: |
@@ -45,7 +53,8 @@ jobs:
             echo "### Verified HTTPS on disposable Kubernetes"
             echo "\`$IMAGE\`"
             echo '~~~'
-            kubectl get deployment,svc wisecow 2>/dev/null || kubectl get deploy,svc
+            kubectl get deployment/wisecow service/wisecow
+            cat .tls/recovery.txt
             openssl x509 -in .tls/tls.crt -noout -ext subjectAltName
             echo '~~~'
           } >> "$GITHUB_STEP_SUMMARY"
