@@ -1,0 +1,51 @@
+name: Wisecow delivery
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+  packages: write
+jobs:
+  delivery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test operations tools
+        run: python3 -m unittest discover -s tests -v
+      - name: Build image
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_SHA"
+          docker build -t "$image" .
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+      - name: Verify renderer with a read-only filesystem
+        run: docker run --rm --read-only --cap-drop ALL "$IMAGE" --render | grep -F '^__^'
+      - name: Publish commit image to GHCR
+        if: github.event_name != 'pull_request'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+          docker logout ghcr.io
+      - name: Create disposable Kubernetes cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: wisecow
+      - name: Deploy and verify HTTPS through the Service
+        run: bash scripts/deploy.sh "$IMAGE"
+      - name: Collect diagnostics
+        if: failure()
+        run: |
+          kubectl --context kind-wisecow get pods,svc,events
+          kubectl --context kind-wisecow logs -l app=wisecow --tail=30
+      - name: Record deployment evidence
+        run: |
+          {
+            echo "### Verified HTTPS on disposable Kubernetes"
+            echo "\`$IMAGE\`"
+            echo '~~~'
+            kubectl get deployment,svc wisecow 2>/dev/null || kubectl get deploy,svc
+            openssl x509 -in .tls/tls.crt -noout -ext subjectAltName
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
